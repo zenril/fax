@@ -152,6 +152,8 @@
       this.gl = gl; this.canvas = canvas;
       const L = M.layers;
       this.fc1 = dense(L.fc1); this.fc2 = dense(L.fc2); this.fc3 = dense(L.fc3); this.met = dense(L.met);
+      this.fc2b = L.fc2b ? dense(L.fc2b) : null;
+      this.fourier = M.fourier || null;      // 2 x NF frequencies applied to the point before fc1
       this.mmean = M.mmean; this.mstd = M.mstd;
       this.conv = ['c1', 'c2', 'c3', 'c4'].map(k => convT(L[k]));
       this.codes = M.codes; this.names = M.names; this.radius = M.radius;
@@ -164,7 +166,7 @@
       gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
       // tensor shapes: start 256 x 6 x 4, doubling
-      this.shapes = [{ C: 256, H: 6, W: 4 }];
+      this.shapes = [{ C: this.fc3.out / 24, H: 6, W: 4 }];
       for (const c of this.conv) { const s = this.shapes[this.shapes.length - 1]; this.shapes.push({ C: c.cout, H: s.H * 2, W: s.W * 2 }); }
       this.tex = this.shapes.map((s, i) => this.tensorTex(s, i > 0));
       this.wtex = this.conv.map(c => this.weightTex(c));
@@ -213,7 +215,18 @@
     /* Decode a 2D point into the SDF texture; returns metrics in x-heights. */
     decode(z) {
       const gl = this.gl;
-      const h1 = mv(this.fc1, z, true), h2 = mv(this.fc2, h1, true);
+      let x = z;
+      if (this.fourier) {
+        const B = this.fourier, nf = B[0].length;
+        x = new Float32Array(2 + 2 * nf); x[0] = z[0]; x[1] = z[1];
+        for (let j = 0; j < nf; j++) {
+          const p = z[0] * B[0][j] + z[1] * B[1][j];
+          x[2 + j] = Math.sin(p); x[2 + nf + j] = Math.cos(p);
+        }
+      }
+      const h1 = mv(this.fc1, x, true);
+      let h2 = mv(this.fc2, h1, true);
+      if (this.fc2b) h2 = mv(this.fc2b, h2, true);
       const m = mv(this.met, h2, false);
       for (let i = 0; i < 6; i++) this.metrics[i] = m[i] * this.mstd[i] + this.mmean[i];
       const h3 = mv(this.fc3, h2, true);

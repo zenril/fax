@@ -63,23 +63,33 @@ mstd = M.reshape(N, -1).std(0) + 1e-3
 mmean = M.reshape(N, -1).mean(0)
 
 
+C0, C1, C2, C3 = 384, 192, 96, 48
+NF, FS = 32, 3.0          # Fourier features of the 2D point: count, frequency scale
+
+
 class Dec(nn.Module):
     def __init__(s):
         super().__init__()
-        s.fc1 = nn.Linear(2, 256)
-        s.fc2 = nn.Linear(256, 256)
-        s.fc3 = nn.Linear(256, 256 * 6 * 4)
+        g = torch.Generator().manual_seed(7)
+        s.register_buffer('B', torch.randn(2, NF, generator=g) * FS)
+        s.fc1 = nn.Linear(2 + 2 * NF, 256)
+        s.fc2 = nn.Linear(256, 512)
+        s.fc2b = nn.Linear(512, 256)
+        s.fc3 = nn.Linear(256, C0 * 6 * 4)
         s.met = nn.Linear(256, 6)
-        s.c1 = nn.ConvTranspose2d(256, 128, 4, 2, 1)
-        s.c2 = nn.ConvTranspose2d(128, 64, 4, 2, 1)
-        s.c3 = nn.ConvTranspose2d(64, 32, 4, 2, 1)
-        s.c4 = nn.ConvTranspose2d(32, 3, 4, 2, 1)
+        s.c1 = nn.ConvTranspose2d(C0, C1, 4, 2, 1)
+        s.c2 = nn.ConvTranspose2d(C1, C2, 4, 2, 1)
+        s.c3 = nn.ConvTranspose2d(C2, C3, 4, 2, 1)
+        s.c4 = nn.ConvTranspose2d(C3, 3, 4, 2, 1)
 
     def forward(s, z):
-        h = F.silu(s.fc1(z))
+        p = z @ s.B
+        h = torch.cat([z, torch.sin(p), torch.cos(p)], 1)
+        h = F.silu(s.fc1(h))
         h = F.silu(s.fc2(h))
+        h = F.silu(s.fc2b(h))
         m = s.met(h)
-        x = F.silu(s.fc3(h)).view(-1, 256, 6, 4)
+        x = F.silu(s.fc3(h)).view(-1, C0, 6, 4)
         x = F.silu(s.c1(x))
         x = F.silu(s.c2(x))
         x = F.silu(s.c3(x))
@@ -94,7 +104,8 @@ mstd, mmean = mstd.to(dev), mmean.to(dev)
 Mn = (M.reshape(N, -1) - mmean) / mstd
 
 STEPS = int(sys.argv[1]) if len(sys.argv) > 1 else 30000
-SIG = 0.035
+SIG = 0.045
+SIG_END = 0.015
 LR = float(sys.argv[2]) if len(sys.argv) > 2 else 5e-4
 opt = torch.optim.Adam([{'params': dec.parameters(), 'lr': 1e-3},
                         {'params': [codes], 'lr': 3e-3}])
@@ -108,7 +119,8 @@ for step in range(STEPS):
     idx[:4] = anchor                                   # keep the centre sharp
     c = codes[idx]
     c = torch.where((idx == anchor)[:, None], torch.zeros_like(c), c)
-    z = c + SIG * torch.randn_like(c)
+    sig = SIG_END + (SIG - SIG_END) * 0.5 * (1 + math.cos(math.pi * step / STEPS))
+    z = c + sig * torch.randn_like(c)
     y, m = dec(z)
     t = S[idx]
     w = 1 + 3 * (t.abs() < 0.4).float()
@@ -147,7 +159,7 @@ def q8(W, axis):
 
 sd = {k: v.detach().cpu().numpy() for k, v in dec.state_dict().items()}
 layers = {}
-for k in ('fc1', 'fc2', 'fc3', 'met'):
+for k in ('fc1', 'fc2', 'fc2b', 'fc3', 'met'):
     W = sd[k + '.weight']
     q, sc = q8(W, 0)
     layers[k] = {'out': W.shape[0], 'inp': W.shape[1], 'W': q, 's': sc, 'b': b64(sd[k + '.bias'])}
@@ -163,7 +175,7 @@ model = {
     'H': meta['H'], 'W': meta['W'], 'U': meta['U'], 'TOP': meta['TOP'], 'CLAMP': meta['CLAMP'],
     'anchor': anchor, 'mmean': mmean.cpu().numpy().round(5).tolist(), 'mstd': mstd.cpu().numpy().round(5).tolist(),
     'radius': float(np.percentile(np.linalg.norm(cz, axis=1), 99)),
-    'layers': layers, 'codes': pts, 'names': names, 'cats': cats,
+    'layers': layers, 'fourier': sd['B'].round(5).tolist(), 'codes': pts, 'names': names, 'cats': cats,
 }
 os.makedirs(os.path.join(HERE, '..', 'site'), exist_ok=True)
 with open(os.path.join(HERE, '..', 'site', 'model.js'), 'w') as f:

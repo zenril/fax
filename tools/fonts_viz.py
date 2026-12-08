@@ -5,8 +5,8 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, '_space')
 src = open(os.path.join(HERE, 'fonts_train.py')).read()
-ns = {}
-exec(src[src.index('class Dec'):src.index('dec = Dec()')], {'nn': torch.nn, 'F': torch.nn.functional, 'torch': torch}, ns)
+ns = {'nn': torch.nn, 'F': torch.nn.functional, 'torch': torch}
+exec(src[src.index('C0, C1') if 'C0, C1' in src else src.index('class Dec'):src.index('dec = Dec()')], ns)
 ck = torch.load(os.path.join(HERE, 'fontspace.pt'), weights_only=False)
 dec = ns['Dec'](); dec.load_state_dict(ck['dec']); dec.eval()
 codes = ck['codes']
