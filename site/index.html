@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fax: font space</title>
+<meta name="claude:search" content="An interactive type experiment: the word fax drawn large in black on white by a small neural network trained on thousands of fonts. Moving the pointer travels across a two-dimensional map of letterforms with a plain sans serif at the centre, so the word morphs smoothly between real typefaces and invented ones. Like a font explorer or a latent-space morphing demo, with drift and rapid modes.">
+<style>
+  /* VOICE: plain, black on white, the letterforms are the only thing.
+     IDEA: a type specimen sheet you can travel through.
+     PICTURE: one huge word in the middle, a tiny map of the font space in the corner.
+     COLOUR and TYPE: pure black ink, white paper, grey monospace captions.
+     LAYOUT: full-screen canvas, captions in the corners. */
+</style>
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; overflow: hidden; }
+  body { cursor: crosshair; touch-action: none; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #888; }
+  #c { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #map { position: fixed; right: 20px; bottom: 20px; width: 150px; height: 150px; }
+  #name { position: fixed; left: 20px; bottom: 20px; max-width: 60vw; }
+  #name b { color: #111; font-weight: 500; }
+  #mode { position: fixed; right: 20px; top: 18px; }
+  #hint { position: fixed; left: 50%; top: 18px; transform: translateX(-50%); transition: opacity 1.2s; white-space: nowrap; }
+  .hide #map, .hide #name, .hide #mode, .hide #hint { display: none; }
+  #err { position: fixed; inset: 0; display: none; place-items: center; color: #111; font-size: 14px; padding: 2em; text-align: center; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<canvas id="map"></canvas>
+<div id="name"></div>
+<div id="mode"></div>
+<div id="hint">move the mouse · M mode · space random font · C centre · click lock · H hide</div>
+<div id="err"></div>
+<script src="model.js"></script>
+<script src="fontspace.js"></script>
+<script>
+(function () {
+  'use strict';
+  const q = new URLSearchParams(location.search);
+  const cv = document.getElementById('c'), mapC = document.getElementById('map');
+  const nameEl = document.getElementById('name'), modeEl = document.getElementById('mode'), hint = document.getElementById('hint');
+  let fs;
+  try { fs = new FontSpace(cv); }
+  catch (e) {
+    const el = document.getElementById('err'); el.style.display = 'grid';
+    el.textContent = 'This needs WebGL2 with float render targets: ' + e.message; return;
+  }
+  const R = fs.radius;                 // most fonts sit within this radius
+  const REACH = 1.15;                  // how far past the fonts the screen corners go
+
+  // ---------- state
+  const MODES = ['follow', 'drift', 'rapid'];
+  let mode = MODES.includes(q.get('mode')) ? q.get('mode') : 'follow';
+  let z = [0, 0], target = [0, 0], locked = false, lastDecoded = null, t0 = performance.now();
+  let pointer = null, rapidAt = 0;
+  if (q.get('z')) { const v = q.get('z').split(',').map(Number); if (v.length === 2) { z = v.slice(); target = v.slice(); } }
+  if (q.get('font')) {
+    const k = fs.names.findIndex(n => n.toLowerCase() === q.get('font').toLowerCase());
+    if (k >= 0) { z = fs.codes[k].slice(); target = z.slice(); locked = true; }
+  }
+  if (q.get('ui') === '0') document.body.classList.add('hide');
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr);
+    mapC.width = 150 * dpr; mapC.height = 150 * dpr;
+    drawMapBase(); lastDecoded = null;
+  }
+
+  // screen point -> latent point. Centre of the screen is Arial; the edge of the
+  // inscribed circle is the edge of the fonts, the corners go past it.
+  function toLatent(x, y) {
+    const h = Math.min(innerWidth, innerHeight) / 2;
+    let px = (x - innerWidth / 2) / h, py = -(y - innerHeight / 2) / h;
+    let r = Math.hypot(px, py) * R;
+    const max = R * REACH;
+    const rr = r < R ? r : R + (max - R) * Math.tanh((r - R) / (max - R));
+    const k = r > 1e-9 ? rr / r : 0;
+    return [px * R * k, py * R * k];
+  }
+
+  // ---------- minimap
+  let mapBase = null;
+  function mapXY(p, size) {
+    const s = size / 2 / (R * REACH);
+    return [size / 2 + p[0] * s, size / 2 - p[1] * s];
+  }
+  function drawMapBase() {
+    const c = document.createElement('canvas'); c.width = mapC.width; c.height = mapC.height;
+    const g = c.getContext('2d'), n = c.width, dpr = n / 150;
+    g.fillStyle = '#c8c8c8';
+    for (const p of fs.codes) { const [x, y] = mapXY(p, n); g.fillRect(x - 0.6 * dpr, y - 0.6 * dpr, 1.2 * dpr, 1.2 * dpr); }
+    g.strokeStyle = '#e4e4e4'; g.lineWidth = dpr;
+    g.beginPath(); g.arc(n / 2, n / 2, n / 2 / REACH, 0, Math.PI * 2); g.stroke();
+    mapBase = c;
+  }
+  function drawMap(near) {
+    const g = mapC.getContext('2d'), n = mapC.width, dpr = n / 150;
+    g.clearRect(0, 0, n, n); g.drawImage(mapBase, 0, 0);
+    if (near) { const [x, y] = mapXY(fs.codes[near.i], n); g.fillStyle = '#888'; g.fillRect(x - 1.5 * dpr, y - 1.5 * dpr, 3 * dpr, 3 * dpr); }
+    const [x, y] = mapXY(z, n);
+    g.fillStyle = '#000'; g.beginPath(); g.arc(x, y, 3 * dpr, 0, Math.PI * 2); g.fill();
+  }
+
+  // ---------- input
+  function setPointer(x, y) { pointer = [x, y]; }
+  addEventListener('pointermove', e => setPointer(e.clientX, e.clientY));
+  addEventListener('pointerdown', e => { setPointer(e.clientX, e.clientY); if (e.pointerType === 'mouse') locked = !locked; });
+  addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (k === 'm') { mode = MODES[(MODES.indexOf(mode) + 1) % MODES.length]; locked = false; }
+    else if (k === ' ') { const i = Math.floor(Math.random() * fs.codes.length); target = fs.codes[i].slice(); locked = true; e.preventDefault(); }
+    else if (k === 'c') { target = [0, 0]; locked = true; }
+    else if (k === 'h') document.body.classList.toggle('hide');
+  });
+  addEventListener('resize', resize);
+  setTimeout(() => { hint.style.opacity = 0; }, 5000);
+
+  // ---------- loop
+  function frame(now) {
+    const t = (now - t0) / 1000;
+    let ease = 0.12;
+    if (!locked) {
+      if (mode === 'follow' && pointer) target = toLatent(pointer[0], pointer[1]);
+      else if (mode === 'drift') {
+        // a slow loop that breathes in to Arial and out past the edges
+        const r = R * (0.15 + 1.05 * (0.5 - 0.5 * Math.cos(t * 0.21)));
+        const a = t * 0.17 + 1.3 * Math.sin(t * 0.053);
+        target = [r * Math.cos(a), r * Math.sin(a)]; ease = 0.05;
+      } else if (mode === 'rapid') {
+        if (now > rapidAt) { target = fs.codes[Math.floor(Math.random() * fs.codes.length)].slice(); rapidAt = now + 140; }
+        ease = 1;
+      }
+    }
+    z[0] += (target[0] - z[0]) * ease; z[1] += (target[1] - z[1]) * ease;
+
+    if (!lastDecoded || Math.hypot(z[0] - lastDecoded[0], z[1] - lastDecoded[1]) > 1e-4 || cv._dirty !== false) {
+      fs.decode(z);
+      const ux = Math.min(cv.height * 0.2, cv.width * 0.8 / 3.6);
+      fs.draw(ux);
+      lastDecoded = z.slice(); cv._dirty = false;
+      const near = fs.nearest(z, 2)[0];
+      drawMap(near);
+      const far = near.d > 0.22;
+      nameEl.innerHTML = (far ? 'no real font here · nearest ' : '') + '<b>' + esc(near.name) + '</b>' +
+        (far ? '' : near.d < 0.03 ? '' : ' · ' + near.d.toFixed(2) + ' away');
+    }
+    modeEl.textContent = mode + (locked ? ' · locked' : '');
+    requestAnimationFrame(frame);
+  }
+  function esc(s) { return s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
+  addEventListener('resize', () => { cv._dirty = true; });
+
+  resize();
+  requestAnimationFrame(frame);
+  window.Fax = { fs, get z() { return z.slice(); }, go(p) { target = p.slice(); z = p.slice(); locked = true; },
+    setMode(m) { mode = m; locked = false; } };
+})();
+</script>
+</body>
+</html>

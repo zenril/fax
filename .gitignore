@@ -1,0 +1,9 @@
+# downloaded fonts and derived training data: rebuild with tools/fonts_get.py and tools/fonts_sdf.py
+fontsrc/
+tools/fontdata.npz
+tools/fontdata.json
+tools/fontspace.pt
+tools/*.log
+__pycache__/
+node_modules/
+.wrangler/
