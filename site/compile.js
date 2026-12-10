@@ -28,25 +28,35 @@
   // with the same ridge lift as the screen shader; returns {v, gw, gh}
   function resample(sdf, W, H, clamp, ridge) {
     const gw = W * UP, gh = H * UP, v = new Float32Array(gw * gh);
-    const tap = (x, y) => sdf[Math.min(H - 1, Math.max(0, y)) * W + Math.min(W - 1, Math.max(0, x))];
+    // copy with a 2-texel clamped border so taps need no bounds checks
+    const PW = W + 4, pad = new Float32Array(PW * (H + 4));
+    for (let y = 0; y < H + 4; y++) for (let x = 0; x < PW; x++)
+      pad[y * PW + x] = sdf[Math.min(H - 1, Math.max(0, y - 2)) * W + Math.min(W - 1, Math.max(0, x - 2))] * clamp;
     const wx = [], dx = [], ix = [];
     for (let i = 0; i < gw; i++) {
       const f = (i + 0.5) / UP - 0.5, fl = Math.floor(f);
-      wx.push(bspline(f - fl)); dx.push(dbspline(f - fl)); ix.push(fl - 1);
+      wx.push(bspline(f - fl)); dx.push(dbspline(f - fl)); ix.push(fl - 1 + 2);
     }
     for (let j = 0; j < gh; j++) {
-      const f = (j + 0.5) / UP - 0.5, fl = Math.floor(f), wy = bspline(f - fl), dy = dbspline(f - fl), by = fl - 1;
+      const f = (j + 0.5) / UP - 0.5, fl = Math.floor(f), wy = bspline(f - fl), dy = dbspline(f - fl), by = fl - 1 + 2;
+      const near = (Math.floor((j + 0.5) / UP) + 2) * PW;
       for (let i = 0; i < gw; i++) {
-        const w = wx[i], d = dx[i], bx = ix[i];
-        let s = 0, sx = 0, sy = 0;
-        for (let y = 0; y < 4; y++) {
-          const r0 = tap(bx, by + y), r1 = tap(bx + 1, by + y), r2 = tap(bx + 2, by + y), r3 = tap(bx + 3, by + y);
-          const a = w[0] * r0 + w[1] * r1 + w[2] * r2 + w[3] * r3;
-          s += wy[y] * a; sy += dy[y] * a;
-          sx += wy[y] * (d[0] * r0 + d[1] * r1 + d[2] * r2 + d[3] * r3);
+        let val = pad[near + Math.floor((i + 0.5) / UP) + 2];
+        // far from any edge the sign can't change (the field moves at most ~2px
+        // under the spline and the lift adds at most `ridge`): skip the spline
+        if (val > -3 - ridge && val < 3) {
+          const w = wx[i], d = dx[i], bx = ix[i];
+          let s = 0, sx = 0, sy = 0;
+          for (let y = 0; y < 4; y++) {
+            const o = (by + y) * PW + bx;
+            const r0 = pad[o], r1 = pad[o + 1], r2 = pad[o + 2], r3 = pad[o + 3];
+            const a = w[0] * r0 + w[1] * r1 + w[2] * r2 + w[3] * r3;
+            s += wy[y] * a; sy += dy[y] * a;
+            sx += wy[y] * (d[0] * r0 + d[1] * r1 + d[2] * r2 + d[3] * r3);
+          }
+          const g = Math.hypot(sx, sy);
+          val = s + ridge * Math.min(1, Math.max(0, 1 - g));
         }
-        const g = Math.hypot(sx, sy) * clamp;
-        const val = s * clamp + ridge * Math.min(1, Math.max(0, 1 - g));
         // a negative frame so every contour closes inside the cell
         v[j * gw + i] = (i === 0 || j === 0 || i === gw - 1 || j === gh - 1) ? Math.min(val, -1e-3) : val;
       }
@@ -57,49 +67,46 @@
   // marching squares: closed polygons in cell px, positive (ink) side consistent
   function trace(g) {
     const { v, gw, gh } = g;
-    const pts = new Map(), next = new Map();
-    const val = (i, j) => v[j * gw + i];
+    const next = new Int32Array(2 * gw * gh).fill(-1), starts = [];
     // edge ids: horizontal (i,j)-(i+1,j) = 2*(j*gw+i), vertical (i,j)-(i,j+1) = 2*(j*gw+i)+1
     const point = (id) => {
-      if (pts.has(id)) return pts.get(id);
       const k = id >> 1, i = k % gw, j = (k - i) / gw;
-      const a = val(i, j), b = id & 1 ? val(i, j + 1) : val(i + 1, j), t = a / (a - b);
-      const p = id & 1 ? [i + 0.5, j + 0.5 + t] : [i + 0.5 + t, j + 0.5];
-      p[0] /= UP; p[1] /= UP;
-      pts.set(id, p);
-      return p;
+      const a = v[k], b = id & 1 ? v[k + gw] : v[k + 1], t = a / (a - b);
+      return id & 1 ? [(i + 0.5) / UP, (j + 0.5 + t) / UP] : [(i + 0.5 + t) / UP, (j + 0.5) / UP];
     };
+    const corners = [false, false, false, false], edges = [0, 0, 0, 0], into = [], out = [];
+    const link = (a, b) => { next[a] = b; starts.push(a); };
     for (let j = 0; j < gh - 1; j++) for (let i = 0; i < gw - 1; i++) {
-      const a = val(i, j) > 0, b = val(i + 1, j) > 0, c = val(i + 1, j + 1) > 0, d = val(i, j + 1) > 0;
-      const n = a + b + c + d;
-      if (n === 0 || n === 4) continue;
-      const eT = 2 * (j * gw + i), eB = 2 * ((j + 1) * gw + i), eL = 2 * (j * gw + i) + 1, eR = 2 * (j * gw + i + 1) + 1;
+      const k0 = j * gw + i;
+      const a = v[k0] > 0, b = v[k0 + 1] > 0, c = v[k0 + gw + 1] > 0, d = v[k0 + gw] > 0;
+      if (a === b && b === c && c === d) continue;
       // walk the cell's corners clockwise (on screen): a(tl) b(tr) c(br) d(bl);
       // edges between them: T(a-b) R(b-c) B(c-d) L(d-a). A segment runs from the
       // edge where ink starts to the edge where it ends, so ink is always on one side.
-      const corners = [a, b, c, d], edges = [eT, eR, eB, eL];
-      const into = [], out = [];
+      corners[0] = a; corners[1] = b; corners[2] = c; corners[3] = d;
+      edges[0] = 2 * k0; edges[1] = 2 * (k0 + 1) + 1; edges[2] = 2 * (k0 + gw); edges[3] = 2 * k0 + 1;
+      into.length = 0; out.length = 0;
       for (let k = 0; k < 4; k++) {
         const p = corners[k], q = corners[(k + 1) & 3];
         if (!p && q) into.push(k);
         if (p && !q) out.push(k);
       }
-      if (into.length === 1) { next.set(edges[out[0]], edges[into[0]]); continue; }
+      if (into.length === 1) { link(edges[out[0]], edges[into[0]]); continue; }
       // saddle: decide with the centre value
-      const centre = (val(i, j) + val(i + 1, j) + val(i + 1, j + 1) + val(i, j + 1)) / 4 > 0;
+      const centre = (v[k0] + v[k0 + 1] + v[k0 + gw + 1] + v[k0 + gw]) / 4 > 0;
       for (const o of out) {
         // ink between out-edge o and the in-edge either just before it (connected
         // centre) or just after it (separate corners)
         const k = centre ? (o + 1) & 3 : (o + 3) & 3;
-        next.set(edges[o], edges[into.includes(k) ? k : into[0]]);
+        link(edges[o], edges[into.includes(k) ? k : into[0]]);
       }
     }
-    const polys = [], seen = new Set();
-    for (const start of next.keys()) {
-      if (seen.has(start)) continue;
+    const polys = [], seen = new Uint8Array(next.length);
+    for (const start of starts) {
+      if (seen[start]) continue;
       const poly = [];
       let e = start;
-      while (!seen.has(e) && next.has(e)) { seen.add(e); poly.push(point(e)); e = next.get(e); }
+      while (e >= 0 && !seen[e]) { seen[e] = 1; poly.push(point(e)); e = next[e]; }
       if (poly.length > 2) polys.push(poly);
     }
     return polys;
