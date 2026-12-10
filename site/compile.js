@@ -42,7 +42,7 @@
       const near = (Math.floor((j + 0.5) / UP) + 2) * PW;
       for (let i = 0; i < gw; i++) {
         let val = pad[near + Math.floor((i + 0.5) / UP) + 2];
-        // far from any edge the sign can't change (the field moves at most ~2px
+        // far from any edge the sign can't change (the field moves at most ~1px
         // under the spline and the lift adds at most `ridge`): skip the spline
         if (val > -3 - ridge && val < 3) {
           const w = wx[i], d = dx[i], bx = ix[i];
