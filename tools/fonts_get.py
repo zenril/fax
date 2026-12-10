@@ -1,14 +1,15 @@
-"""Download Google Fonts families subset to the glyphs f, a, x.
+"""Download Google Fonts families subset to printable ASCII (! to ~).
 
 For each Latin family: the regular weight, the lightest and heaviest weights,
-and the regular italic, when they exist. Fonts land in fontsrc/gf/ and an
-index in fontsrc/gf/index.json.
+and the regular italic, when they exist. Fonts land in fontsrc/ascii/ and an
+index in fontsrc/ascii/index.json.
 """
 import json, os, re, sys, urllib.request, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.join(os.path.dirname(__file__), '..', 'fontsrc')
-OUT = os.path.join(ROOT, 'gf')
+OUT = os.path.join(ROOT, 'ascii')
+TEXT = urllib.parse.quote(''.join(chr(c) for c in range(33, 127)), safe='')
 os.makedirs(OUT, exist_ok=True)
 META = os.path.join(ROOT, 'meta.json')
 if not os.path.exists(META):
@@ -56,7 +57,7 @@ def one(f):
         return []
     q = urllib.parse.quote(fam) + ':' + ','.join(st)
     try:
-        css = get('https://fonts.googleapis.com/css?family=%s&text=fax' % q).decode()
+        css = get('https://fonts.googleapis.com/css?family=%s&text=%s' % (q, TEXT)).decode()
     except Exception as e:
         return [{'family': fam, 'error': str(e)}]
     res = []

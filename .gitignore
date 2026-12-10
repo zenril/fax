@@ -7,3 +7,5 @@ tools/*.log
 __pycache__/
 node_modules/
 .wrangler/
+tools/fontdata_sdf.npy
+tools/fontspace_ckpt.pt

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<!-- Headless check of the font compiler: tools/test_compile.sh writes OTFs for a few points. -->
+<html><body>
+<canvas id="c" width="64" height="64"></canvas>
+<pre id="out">pending</pre>
+<script src="../site/vendor/opentype.min.js"></script>
+<script src="../site/fontspace.js"></script>
+<script src="../site/compile.js"></script>
+<script>
+(async () => {
+  const out = document.getElementById('out');
+  try {
+    const fs = await FontSpace.load(document.getElementById('c'), '../site/');
+    const pts = (new URLSearchParams(location.search).get('z') || '0,0').split(';').map(s => s.split(',').map(Number));
+    const res = [];
+    for (const z of pts) {
+      const t = performance.now();
+      const buf = FaxCompile.build(fs, z, { family: 'Fax test ' + z.join(' ') });
+      const u = new Uint8Array(buf); let s = '';
+      for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+      res.push({ z, ms: Math.round(performance.now() - t), b64: btoa(s) });
+    }
+    out.textContent = JSON.stringify(res);
+  } catch (e) { out.textContent = 'ERROR ' + e.stack; }
+})();
+</script>
+</body></html>

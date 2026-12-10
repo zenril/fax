@@ -4,77 +4,99 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>fax: font space</title>
-<meta name="claude:search" content="An interactive type experiment: the word fax drawn large in black on white by a small neural network trained on thousands of fonts. Moving the pointer travels across a two-dimensional map of letterforms with a plain sans serif at the centre, so the word morphs smoothly between real typefaces and invented ones. Like a font explorer or a latent-space morphing demo, with drift and rapid modes.">
+<meta name="claude:search" content="An interactive type experiment: text you type drawn large in black on white by a neural network trained on thousands of fonts. Moving the pointer travels across a two-dimensional map of letterforms with a plain sans serif at the centre, so the type morphs smoothly between real typefaces and invented ones. Click to lock a point and compile it into a downloadable OpenType font. Like a font explorer, latent-space morphing demo or generative font maker.">
 <style>
   /* VOICE: plain, black on white, the letterforms are the only thing.
-     IDEA: a type specimen sheet you can travel through.
-     PICTURE: one huge word in the middle, a tiny map of the font space in the corner.
+     IDEA: a type specimen sheet you can travel through, and take a font home from.
+     PICTURE: your words huge in the middle, a tiny map of the font space in the corner.
      COLOUR and TYPE: pure black ink, white paper, grey monospace captions.
-     LAYOUT: full-screen canvas, captions in the corners. */
+     LAYOUT: full-screen canvas, captions in the corners, one action at the bottom. */
 </style>
 <style>
   html, body { margin: 0; height: 100%; background: #fff; overflow: hidden; }
   body { cursor: crosshair; touch-action: none; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #888; }
   #c { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #ta { position: fixed; left: -9999px; top: 0; width: 10px; height: 10px; opacity: 0; }
   #map { position: fixed; right: 20px; bottom: 20px; width: 150px; height: 150px; }
-  #name { position: fixed; left: 20px; bottom: 20px; max-width: 60vw; }
+  #name { position: fixed; left: 20px; bottom: 20px; max-width: 40vw; }
   #name b { color: #111; font-weight: 500; }
-  #mode { position: fixed; right: 20px; top: 18px; }
-  #hint { position: fixed; left: 50%; top: 18px; transform: translateX(-50%); transition: opacity 1.2s; white-space: nowrap; }
-  .hide #map, .hide #name, .hide #mode, .hide #hint { display: none; }
-  #err { position: fixed; inset: 0; display: none; place-items: center; color: #111; font-size: 14px; padding: 2em; text-align: center; }
+  #ctl { position: fixed; right: 20px; top: 18px; display: flex; gap: 14px; }
+  #hint { position: fixed; left: 20px; top: 18px; transition: opacity 1.2s; }
+  #act { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; gap: 10px; align-items: center; white-space: nowrap; }
+  button { font: inherit; color: #888; background: none; border: 0; padding: 0; cursor: pointer; }
+  button:hover, button.on { color: #111; }
+  #act button { color: #111; border: 1px solid #111; border-radius: 3px; padding: 6px 12px; background: #fff; }
+  #act button:hover { background: #111; color: #fff; }
+  #act button.quiet { border-color: #ccc; color: #888; }
+  #act button.quiet:hover { background: #fff; color: #111; border-color: #111; }
+  #act button:disabled { opacity: .5; cursor: wait; }
+  #caret { position: fixed; width: 2px; background: #111; pointer-events: none; animation: blink 1.06s steps(1) infinite; display: none; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .hide #map, .hide #name, .hide #hint, .hide #act, .hide #caret, .hide #ctl > :not(#bHide) { display: none !important; }
+  #err { position: fixed; inset: 0; display: grid; place-items: center; color: #888; font-size: 13px; padding: 2em; text-align: center; pointer-events: none; }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
+<textarea id="ta" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="text to set">fax</textarea>
 <canvas id="map"></canvas>
+<div id="caret"></div>
 <div id="name"></div>
-<div id="mode"></div>
-<div id="hint">move the mouse · M mode · space random font · C centre · click lock · H hide</div>
-<div id="err"></div>
-<script src="model.js"></script>
+<div id="ctl">
+  <button data-mode="follow">follow</button><button data-mode="drift">drift</button><button data-mode="rapid">rapid</button>
+  <span>·</span><button id="bRand">random</button><button id="bCentre">centre</button><button id="bHide">hide</button>
+</div>
+<div id="hint">type anything · move to morph · click to lock a point and compile it into a font</div>
+<div id="act"></div>
+<div id="err">loading the font space…</div>
+<script src="vendor/opentype.min.js"></script>
 <script src="fontspace.js"></script>
+<script src="compile.js"></script>
 <script>
-(function () {
+(async function () {
   'use strict';
   const q = new URLSearchParams(location.search);
-  const cv = document.getElementById('c'), mapC = document.getElementById('map');
-  const nameEl = document.getElementById('name'), modeEl = document.getElementById('mode'), hint = document.getElementById('hint');
+  const $ = id => document.getElementById(id);
+  const cv = $('c'), mapC = $('map'), ta = $('ta'), caret = $('caret'), nameEl = $('name'), act = $('act'), err = $('err');
   let fs;
-  try { fs = new FontSpace(cv); }
-  catch (e) {
-    const el = document.getElementById('err'); el.style.display = 'grid';
-    el.textContent = 'This needs WebGL2 with float render targets: ' + e.message; return;
-  }
+  try { fs = await FontSpace.load(cv); }
+  catch (e) { err.style.color = '#111'; err.textContent = 'This needs WebGL2 with float render targets: ' + e.message; return; }
+  err.style.display = 'none';
   const R = fs.radius;                 // most fonts sit within this radius
   const REACH = 1.15;                  // how far past the fonts the screen corners go
+  const LH = 2.5;                      // line pitch, x-heights
+  const MAXLEN = 280;
+  const touch = matchMedia('(pointer: coarse)').matches;
 
   // ---------- state
   const MODES = ['follow', 'drift', 'rapid'];
   let mode = MODES.includes(q.get('mode')) ? q.get('mode') : 'follow';
-  let z = [0, 0], target = [0, 0], locked = false, lastDecoded = null, t0 = performance.now();
-  let pointer = null, rapidAt = 0;
-  if (q.get('z')) { const v = q.get('z').split(',').map(Number); if (v.length === 2) { z = v.slice(); target = v.slice(); } }
+  let z = [0, 0], target = [0, 0], locked = false, t0 = performance.now();
+  let pointer = null, rapidAt = 0, dirty = true, last = null, ux = 0, busy = false;
+  if (q.get('z')) { const v = q.get('z').split(',').map(Number); if (v.length === 2 && v.every(isFinite)) { z = v.slice(); target = v.slice(); locked = true; } }
   if (q.get('font')) {
     const k = fs.names.findIndex(n => n.toLowerCase() === q.get('font').toLowerCase());
     if (k >= 0) { z = fs.codes[k].slice(); target = z.slice(); locked = true; }
   }
+  if (q.get('text') != null) ta.value = q.get('text');
   if (q.get('ui') === '0') document.body.classList.add('hide');
+  const clean = s => s.replace(/\r/g, '').replace(/[^\x20-\x7e\n]/g, '').slice(0, MAXLEN);
+  ta.value = clean(ta.value);
+  if (!touch) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
 
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr);
     mapC.width = 150 * dpr; mapC.height = 150 * dpr;
-    drawMapBase(); lastDecoded = null;
+    drawMapBase(); dirty = true; ux = 0;
   }
 
   // screen point -> latent point. Centre of the screen is Arial; the edge of the
   // inscribed circle is the edge of the fonts, the corners go past it.
   function toLatent(x, y) {
     const h = Math.min(innerWidth, innerHeight) / 2;
-    let px = (x - innerWidth / 2) / h, py = -(y - innerHeight / 2) / h;
-    let r = Math.hypot(px, py) * R;
-    const max = R * REACH;
+    const px = (x - innerWidth / 2) / h, py = -(y - innerHeight / 2) / h;
+    const r = Math.hypot(px, py) * R, max = R * REACH;
     const rr = r < R ? r : R + (max - R) * Math.tanh((r - R) / (max - R));
     const k = r > 1e-9 ? rr / r : 0;
     return [px * R * k, py * R * k];
@@ -82,10 +104,7 @@
 
   // ---------- minimap
   let mapBase = null;
-  function mapXY(p, size) {
-    const s = size / 2 / (R * REACH);
-    return [size / 2 + p[0] * s, size / 2 - p[1] * s];
-  }
+  function mapXY(p, size) { const s = size / 2 / (R * REACH); return [size / 2 + p[0] * s, size / 2 - p[1] * s]; }
   function drawMapBase() {
     const c = document.createElement('canvas'); c.width = mapC.width; c.height = mapC.height;
     const g = c.getContext('2d'), n = c.width, dpr = n / 150;
@@ -101,21 +120,87 @@
     if (near) { const [x, y] = mapXY(fs.codes[near.i], n); g.fillStyle = '#888'; g.fillRect(x - 1.5 * dpr, y - 1.5 * dpr, 3 * dpr, 3 * dpr); }
     const [x, y] = mapXY(z, n);
     g.fillStyle = '#000'; g.beginPath(); g.arc(x, y, 3 * dpr, 0, Math.PI * 2); g.fill();
+    if (locked) { g.strokeStyle = '#000'; g.lineWidth = dpr; g.beginPath(); g.arc(x, y, 6 * dpr, 0, Math.PI * 2); g.stroke(); }
   }
 
-  // ---------- input
-  function setPointer(x, y) { pointer = [x, y]; }
-  addEventListener('pointermove', e => setPointer(e.clientX, e.clientY));
-  addEventListener('pointerdown', e => { setPointer(e.clientX, e.clientY); if (e.pointerType === 'mouse') locked = !locked; });
-  addEventListener('keydown', e => {
-    const k = e.key.toLowerCase();
-    if (k === 'm') { mode = MODES[(MODES.indexOf(mode) + 1) % MODES.length]; locked = false; }
-    else if (k === ' ') { const i = Math.floor(Math.random() * fs.codes.length); target = fs.codes[i].slice(); locked = true; e.preventDefault(); }
-    else if (k === 'c') { target = [0, 0]; locked = true; }
-    else if (k === 'h') document.body.classList.toggle('hide');
+  // ---------- layout: text -> glyph cells, and where the caret goes
+  function layout(text, met) {
+    const lines = text.split('\n'), rows = [];
+    let maxW = 0;
+    for (const line of lines) {
+      const cells = []; let pen = 0;
+      for (const ch of line) {
+        const g = fs.glyphId(ch);
+        if (g < 0) continue;
+        const c = pen - met[g * 2];
+        cells.push({ g, c, start: pen });
+        pen = c + met[g * 2 + 1];
+      }
+      rows.push({ cells, w: pen, n: line.length }); maxW = Math.max(maxW, pen);
+    }
+    return { rows, maxW };
+  }
+
+  // ---------- controls
+  function setLocked(v) { locked = v; renderAct(); }
+  function renderAct() {
+    act.innerHTML = '';
+    const b = (label, fn, cls) => { const e = document.createElement('button'); e.textContent = label; if (cls) e.className = cls; e.onclick = fn; act.appendChild(e); return e; };
+    if (!locked) { if (touch) b('lock this point', () => setLocked(true)); return; }
+    b('unlock', () => setLocked(false), 'quiet');
+    const dl = b(busy ? 'compiling…' : 'compile & download font', compileFont);
+    dl.disabled = busy;
+  }
+  function fmt(v) { return (v >= 0 ? '+' : '') + v.toFixed(3); }
+  function compileFont() {
+    if (busy) return;
+    busy = true; renderAct();
+    const zz = z.slice(), near = fs.nearest(zz, 1)[0];
+    setTimeout(() => {
+      try {
+        const family = 'Fax ' + fmt(zz[0]) + ' ' + fmt(zz[1]);
+        const buf = FaxCompile.build(fs, zz, { family, description: 'From the fax.org.nz font space at ' + zz.map(v => v.toFixed(3)).join(', ') + ', nearest real font: ' + near.name });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([buf], { type: 'font/otf' }));
+        a.download = 'fax_' + zz.map(v => v.toFixed(3)).join('_') + '.otf';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      } catch (e) { console.error(e); alertMsg('could not compile: ' + e.message); }
+      busy = false; dirty = true; renderAct();
+    }, 30);
+  }
+  let msg = null, msgUntil = 0;
+  function alertMsg(s) { msg = s; msgUntil = performance.now() + 6000; }
+  function setMode(m) {
+    mode = m; setLocked(false);
+    for (const e of document.querySelectorAll('[data-mode]')) e.classList.toggle('on', e.dataset.mode === mode);
+  }
+  for (const e of document.querySelectorAll('[data-mode]')) e.onclick = () => setMode(e.dataset.mode);
+  $('bRand').onclick = () => { target = fs.codes[Math.floor(Math.random() * fs.codes.length)].slice(); setLocked(true); };
+  $('bCentre').onclick = () => { target = [0, 0]; setLocked(true); };
+  $('bHide').onclick = () => document.body.classList.toggle('hide');
+  { const was = locked; setMode(mode); setLocked(was); }
+
+  // keep typing focus on the hidden textarea (desktop); buttons don't steal it
+  for (const el of [cv, $('ctl'), act]) el.addEventListener('mousedown', e => e.preventDefault());
+  ta.addEventListener('blur', () => { if (!touch) setTimeout(() => ta.focus(), 0); });
+  ta.addEventListener('input', () => {
+    const v = clean(ta.value);
+    if (v !== ta.value) { const p = ta.selectionStart; ta.value = v; ta.selectionStart = ta.selectionEnd = Math.min(p, v.length); }
+    dirty = true;
   });
+  for (const ev of ['keyup', 'select', 'click']) ta.addEventListener(ev, () => { dirty = true; });
+  addEventListener('keydown', e => { if (e.key === 'Escape') setLocked(!locked); });
+
+  addEventListener('pointermove', e => { pointer = [e.clientX, e.clientY]; });
+  cv.addEventListener('pointerdown', e => {
+    pointer = [e.clientX, e.clientY];
+    if (e.pointerType === 'mouse') setLocked(!locked);
+    else if (touch) { if (!locked) target = toLatent(e.clientX, e.clientY); }
+  });
+  if (touch) cv.addEventListener('dblclick', () => ta.focus());
   addEventListener('resize', resize);
-  setTimeout(() => { hint.style.opacity = 0; }, 5000);
+  setTimeout(() => { $('hint').style.opacity = 0; }, 7000);
 
   // ---------- loop
   function frame(now) {
@@ -129,33 +214,62 @@
         const a = t * 0.17 + 1.3 * Math.sin(t * 0.053);
         target = [r * Math.cos(a), r * Math.sin(a)]; ease = 0.05;
       } else if (mode === 'rapid') {
-        if (now > rapidAt) { target = fs.codes[Math.floor(Math.random() * fs.codes.length)].slice(); rapidAt = now + 140; }
+        if (now > rapidAt) { target = fs.codes[Math.floor(Math.random() * fs.codes.length)].slice(); rapidAt = now + 160; }
         ease = 1;
       }
     }
     z[0] += (target[0] - z[0]) * ease; z[1] += (target[1] - z[1]) * ease;
 
-    if (!lastDecoded || Math.hypot(z[0] - lastDecoded[0], z[1] - lastDecoded[1]) > 1e-4 || cv._dirty !== false) {
-      fs.decode(z);
-      const ux = Math.min(cv.height * 0.2, cv.width * 0.8 / 3.6);
-      fs.draw(ux);
-      lastDecoded = z.slice(); cv._dirty = false;
-      const near = fs.nearest(z, 2)[0];
+    const moved = !last || Math.hypot(z[0] - last[0], z[1] - last[1]) > 1e-4;
+    if ((moved || dirty) && !busy) {
+      const text = ta.value;
+      const ids = [...text].map(ch => fs.glyphId(ch));
+      const met = fs.decode(z, ids);
+      const L = layout(text, met);
+      const n = L.rows.length, W = cv.width, H = cv.height;
+      const want = Math.min(H * 0.17, W * 0.84 / Math.max(L.maxW, 1.2), H * 0.78 / (n * LH));
+      ux = ux && !dirty ? ux + (want - ux) * 0.25 : want;
+      const s = ux / fs.U, items = [];
+      const dpr = W / innerWidth;
+      let caretAt = null, idx = 0;
+      const sel = ta.selectionDirection === 'backward' ? ta.selectionStart : ta.selectionEnd;
+      L.rows.forEach((row, r) => {
+        const x0 = W / 2 - row.w * ux / 2, base = H / 2 + (r - (n - 1) / 2) * LH * ux + 0.55 * ux;
+        let k = 0;
+        for (const c of row.cells) {
+          if (c.g < fs.NS) items.push({ g: c.g, x: x0 + c.c * ux - fs.W / 2 * s, y: base - fs.TOP * ux, s });
+          if (idx + k === sel) caretAt = [x0 + c.start * ux, base];
+          k++;
+        }
+        if (idx + row.n === sel && !caretAt) caretAt = [x0 + row.w * ux, base];
+        idx += row.n + 1;
+      });
+      fs.drawText(items);
+      if (caretAt && document.activeElement === ta) {
+        caret.style.display = 'block';
+        caret.style.left = (caretAt[0] / dpr + 2) + 'px';
+        caret.style.top = ((caretAt[1] - 1.45 * ux) / dpr) + 'px';
+        caret.style.height = (1.75 * ux / dpr) + 'px';
+      } else caret.style.display = 'none';
+      last = z.slice(); dirty = false;
+      const near = fs.nearest(z, 1)[0];
       drawMap(near);
       const far = near.d > 0.22;
-      nameEl.innerHTML = (far ? 'no real font here · nearest ' : '') + '<b>' + esc(near.name) + '</b>' +
+      if (msg && now < msgUntil) nameEl.textContent = msg;
+      else nameEl.innerHTML = (far ? 'no real font here · nearest ' : '') + '<b>' + esc(near.name) + '</b>' +
         (far ? '' : near.d < 0.03 ? '' : ' · ' + near.d.toFixed(2) + ' away');
     }
-    modeEl.textContent = mode + (locked ? ' · locked' : '');
     requestAnimationFrame(frame);
   }
   function esc(s) { return s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
-  addEventListener('resize', () => { cv._dirty = true; });
 
   resize();
   requestAnimationFrame(frame);
-  window.Fax = { fs, get z() { return z.slice(); }, go(p) { target = p.slice(); z = p.slice(); locked = true; },
-    setMode(m) { mode = m; locked = false; } };
+  window.Fax = {
+    fs, get z() { return z.slice(); }, go(p) { target = p.slice(); z = p.slice(); setLocked(true); },
+    setMode, compile: (zz, o) => FaxCompile.build(fs, zz || z, o || {}),
+    setText(s) { ta.value = clean(s); dirty = true; },
+  };
 })();
 </script>
 </body>

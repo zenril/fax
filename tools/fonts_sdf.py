@@ -1,10 +1,15 @@
-"""Render f, a, x from every font into signed-distance cells.
+"""Render every printable ASCII glyph of every font into signed-distance cells.
 
 Each glyph is scaled so the font's x-height is U output pixels, its baseline
-sits at a fixed row and it is centred on its ink box. Output: tools/fontdata.npz
-with sdf (N,3,H,W) in [-1,1] (positive inside ink), metrics (N,3,2) giving the
-advance's left and right edge relative to the ink centre, in x-heights, and
-tools/fontdata.json with the names.
+sits at a fixed row and it is centred horizontally on its ink box.
+
+Outputs
+  tools/fontdata_sdf.npy  uint8 (N, 94, H, W): signed distance, 0..255 maps to
+                          -CLAMP..+CLAMP px, positive inside ink
+  tools/fontdata.npz      met (N, 95, 2): left and right edge of the advance
+                          relative to the ink centre, in x-heights (index 94 is
+                          the space); ok (N, 95): glyph present and usable
+  tools/fontdata.json     settings and font names
 """
 import glob, json, os, sys
 import numpy as np
@@ -21,23 +26,26 @@ from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..')
-H, W = 96, 64           # output cell
-U = 30.0                # output px per x-height
-TOP = 2.3               # x-heights above the baseline at the top row
+H, W = 112, 96          # output cell
+U = 28.0                # output px per x-height
+TOP = 2.6               # x-heights above the baseline at the top row
 SS = 4                  # supersampling
 CLAMP = 8.0             # sdf clamp in output px
-LET = 'fax'
+CHARS = ''.join(chr(c) for c in range(33, 127))     # 94 glyphs; index 94 = space (metrics only)
+ALNUM = [i for i, c in enumerate(CHARS) if c.isalnum()]
+OVER = 3.0              # glyphs reaching further than this many px past the cell are dropped
 
 
-def has_glyphs(path, index=0):
+def open_font(path, index=0):
+    if path.lower().endswith('.ttc'):
+        return TTCollection(path, lazy=True).fonts[index]
+    return TTFont(path, lazy=True, fontNumber=index)
+
+
+def has_glyphs(path):
     try:
-        if path.lower().endswith('.ttc'):
-            f = TTCollection(path, lazy=True).fonts[index]
-        else:
-            f = TTFont(path, lazy=True, fontNumber=index)
-        cm = f.getBestCmap() or {}
-        ok = all(ord(c) in cm for c in LET)
-        return ok
+        cm = open_font(path).getBestCmap() or {}
+        return all(ord(c) in cm for c in 'abcxyzABCXYZ')
     except Exception:
         return False
 
@@ -66,33 +74,32 @@ class MplPen(BasePen):
         self.v.append((0, 0)); self.c.append(MPath.CLOSEPOLY)
 
 
-def raster(gs, name, k, ox, oy, WW, HH):
-    pen = MplPen(gs, k, ox, oy)
-    gs[name].draw(pen)
-    if not pen.v:
-        return np.zeros((HH, WW), bool)
-    fig = Figure(figsize=(WW / 100, HH / 100), dpi=100)
-    cv = FigureCanvasAgg(fig)
-    ax = fig.add_axes([0, 0, 1, 1]); ax.axis('off')
-    ax.set_xlim(0, WW); ax.set_ylim(0, HH)
-    ax.add_patch(PathPatch(MPath(pen.v, pen.c), fc='k', ec='none', lw=0))
-    cv.draw()
-    return np.asarray(cv.buffer_rgba())[:, :, 0] < 128   # top row first
+class Raster:
+    """One reusable Agg figure the size of a supersampled cell."""
+    def __init__(self, WW, HH):
+        self.fig = Figure(figsize=(WW / 100, HH / 100), dpi=100)
+        self.cv = FigureCanvasAgg(self.fig)
+        self.ax = self.fig.add_axes([0, 0, 1, 1]); self.ax.axis('off')
+        self.ax.set_xlim(0, WW); self.ax.set_ylim(0, HH)
+        self.patch = None
+
+    def __call__(self, pen):
+        if self.patch is not None:
+            self.patch.remove()
+        self.patch = PathPatch(MPath(pen.v, pen.c), fc='k', ec='none', lw=0)
+        self.ax.add_patch(self.patch)
+        self.cv.draw()
+        return np.asarray(self.cv.buffer_rgba())[:, :, 0] < 128   # top row first
 
 
-def render(path, index=0):
-    """Return (sdf (3,H,W), metrics (3,2), info) or None."""
-    if path.lower().endswith('.ttc'):
-        f = TTCollection(path).fonts[index]
-    else:
-        f = TTFont(path, fontNumber=index)
+def render(path):
+    """Return (sdf uint8 (94,H,W), met (95,2), ok (95,)) or None."""
+    f = open_font(path)
     cm = f.getBestCmap() or {}
-    if not all(ord(c) in cm for c in LET):
+    if ord('x') not in cm:
         return None
     gs = f.getGlyphSet()
-    names = [cm[ord(c)] for c in LET]
-    bp = BoundsPen(gs)
-    gs[names[2]].draw(bp)
+    bp = BoundsPen(gs); gs[cm[ord('x')]].draw(bp)
     if not bp.bounds:
         return None
     xh = bp.bounds[3]
@@ -102,44 +109,60 @@ def render(path, index=0):
     k = U * SS / xh
     HH, WW = H * SS, W * SS
     hmtx = f['hmtx']
-    sdfs, mets, border = [], [], 0.0
-    for gn in names:
+    ras = Raster(WW, HH)
+    sdf = np.zeros((len(CHARS), H, W), np.uint8)
+    sdf[:] = 0                                     # -CLAMP: empty
+    met = np.zeros((len(CHARS) + 1, 2), np.float32)
+    ok = np.zeros(len(CHARS) + 1, bool)
+    oy = HH - TOP * U * SS                         # baseline, measured from the bottom
+    for gi, ch in enumerate(CHARS):
+        gn = cm.get(ord(ch))
+        if gn is None or gn not in gs:
+            continue
         bp = BoundsPen(gs); gs[gn].draw(bp)
         if not bp.bounds:
-            return None
+            continue
         x0, y0, x1, y1 = bp.bounds
         cx = (x0 + x1) / 2
         adv = hmtx[gn][0]
+        met[gi] = [(0 - cx) / xh, (adv - cx) / xh]
+        # how far the ink reaches past the cell, in output px
+        over = max((x1 - x0) / 2 * k / SS - W / 2,
+                   y1 * k / SS - TOP * U, -y0 * k / SS - (H - TOP * U))
         ox = WW / 2 - cx * k
-        oy = HH - TOP * U * SS          # baseline, measured from the bottom
-        ink = raster(gs, gn, k, ox, oy, WW, HH)
-        if ink.sum() < 20:
-            return None
-        edge = np.concatenate([ink[0], ink[-1], ink[:, 0], ink[:, -1]]).mean()
-        border = max(border, edge)
+        pen = MplPen(gs, k, ox, oy)
+        gs[gn].draw(pen)
+        if not pen.v:
+            continue
+        ink = ras(pen)
+        if ink.sum() < 4:
+            continue
         din = distance_transform_edt(ink)
         dout = distance_transform_edt(~ink)
         sd = (din - dout) / SS
         sd = sd.reshape(H, SS, W, SS)[:, 1:3, :, 1:3].mean(axis=(1, 3))   # sample at pixel centres
-        sdfs.append(np.clip(sd / CLAMP, -1, 1))
-        mets.append([(0 - cx) / xh, (adv - cx) / xh])
-    info = {'border': float(border), 'ink': [float((s > 0).mean()) for s in sdfs]}
-    return np.stack(sdfs).astype(np.float16), np.array(mets, np.float32), info
+        sdf[gi] = np.round((np.clip(sd / CLAMP, -1, 1) + 1) * 127.5).astype(np.uint8)
+        ok[gi] = over <= OVER
+    gn = cm.get(32)
+    if gn is not None and gn in hmtx.metrics:
+        adv = hmtx[gn][0]
+        met[-1] = [-adv / 2 / xh, adv / 2 / xh]
+        ok[-1] = adv > 0
+    return sdf, met, ok
 
 
 def job(item):
     try:
-        out = render(item['path'])
-    except Exception as e:
+        return item, render(item['path'])
+    except Exception:
         return item, None
-    return item, out
 
 
 def items():
     its = []
-    gf = json.load(open(os.path.join(ROOT, 'fontsrc', 'gf', 'index.json')))
+    gf = json.load(open(os.path.join(ROOT, 'fontsrc', 'ascii', 'index.json')))
     for x in gf:
-        p = os.path.join(ROOT, 'fontsrc', 'gf', x['file'])
+        p = os.path.join(ROOT, 'fontsrc', 'ascii', x['file'])
         name = x['family'] + ('' if x['weight'] == 400 else ' %d' % x['weight']) + (' Italic' if x['italic'] else '')
         its.append({'path': p, 'name': name, 'family': x['family'], 'category': x['category'],
                     'weight': x['weight'], 'italic': x['italic'], 'src': 'google'})
@@ -158,7 +181,6 @@ def items():
         name = fam if sty in ('Regular', 'Normal') else '%s %s' % (fam, sty)
         its.append({'path': p, 'name': name, 'family': fam, 'category': 'Local',
                     'weight': 0, 'italic': 'Italic' in sty, 'src': 'local'})
-    # dedupe by name
     out, names = [], set()
     for it in its:
         if it['name'] in names:
@@ -173,19 +195,20 @@ if __name__ == '__main__':
     if len(sys.argv) > 1:
         its = [i for i in its if sys.argv[1].lower() in i['name'].lower()]
     print('fonts', len(its), flush=True)
-    sdf, met, meta = [], [], []
-    with ProcessPoolExecutor(12) as ex:
-        for n, (it, out) in enumerate(ex.map(job, its, chunksize=8)):
+    sdf, met, ok, meta = [], [], [], []
+    with ProcessPoolExecutor(20) as ex:
+        for n, (it, out) in enumerate(ex.map(job, its, chunksize=4)):
+            if n % 200 == 0:
+                print(n, len(meta), flush=True)
             if out is None:
                 continue
-            s, m, info = out
-            if info['border'] > 0.04:
+            s, m, o = out
+            if o[ALNUM].sum() < 50 or not o[[CHARS.index(c) for c in 'fax']].all():
                 continue
-            sdf.append(s); met.append(m)
+            sdf.append(s); met.append(m); ok.append(o)
             meta.append({k: it[k] for k in ('name', 'family', 'category', 'weight', 'italic', 'src')})
-            if n % 400 == 0:
-                print(n, len(meta), flush=True)
-    np.savez_compressed(os.path.join(HERE, 'fontdata.npz'), sdf=np.stack(sdf), met=np.stack(met))
-    json.dump({'H': H, 'W': W, 'U': U, 'TOP': TOP, 'CLAMP': CLAMP, 'fonts': meta},
+    np.save(os.path.join(HERE, 'fontdata_sdf.npy'), np.stack(sdf))
+    np.savez(os.path.join(HERE, 'fontdata.npz'), met=np.stack(met), ok=np.stack(ok))
+    json.dump({'H': H, 'W': W, 'U': U, 'TOP': TOP, 'CLAMP': CLAMP, 'chars': CHARS, 'fonts': meta},
               open(os.path.join(HERE, 'fontdata.json'), 'w'))
     print('kept', len(meta), 'of', len(its))
